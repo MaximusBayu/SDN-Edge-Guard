@@ -1,0 +1,233 @@
+"""SDN Edge Guard — Ryu application.
+
+Orchestrates the five modules:
+  1. flow-stats collector  (periodic OFPFlowStatsRequest)
+  2. rule layer            (controller/detector.py)
+  3. ML confirmation       (ml/model.joblib, optional)
+  4. mitigation            (meter rate-limit, then drop with timeout)
+  5. ARP guard             (controller/arp_guard.py)
+
+Run:  ryu-manager controller/edge_guard.py
+Env:
+  EG_POLL      stats poll interval in seconds (default 5)
+  EG_MODEL     path to joblib model (default ml/model.joblib; optional)
+  EG_DETECTOR  rules | ml | hybrid (default hybrid)
+  EG_ARP       1 to enable the ARP guard (default 1)
+
+Defensive lab controller; see README.
+"""
+import os
+import time
+import logging
+
+from ryu.base import app_manager
+from ryu.controller import ofp_event
+from ryu.controller.handler import (CONFIG_DISPATCHER, MAIN_DISPATCHER,
+                                     DEAD_DISPATCHER, set_ev_cls)
+from ryu.ofproto import ofproto_v1_3
+from ryu.lib import hub
+from ryu.lib.packet import packet, ethernet, ether_types
+
+from detector import RuleLayer, subnet24
+from arp_guard import ArpGuard
+
+try:
+    from ml.features import flow_to_features
+    import joblib
+except Exception:            # ML is optional; rule layer still works.
+    flow_to_features = None
+    joblib = None
+
+LOG = logging.getLogger("edge_guard")
+
+POLL = int(os.environ.get("EG_POLL", "5"))
+MODEL_PATH = os.environ.get("EG_MODEL", "ml/model.joblib")
+MODE = os.environ.get("EG_DETECTOR", "hybrid")
+ARP_ON = os.environ.get("EG_ARP", "1") == "1"
+
+METER_ID = 1
+METER_RATE_KBPS = 2000       # temporary rate limit applied on first alert
+DROP_TIMEOUT = 30            # seconds a confirmed-attack drop rule lives
+
+# Lab bindings (would come from DHCP snooping in production).
+LAB_BINDINGS = {
+    "10.0.0.%d" % i: ("00:00:00:00:00:%02x" % i, 2, i) for i in range(1, 5)
+}
+
+
+class EdgeGuard(app_manager.RyuApp):
+    OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+
+    def __init__(self, *args, **kwargs):
+        super(EdgeGuard, self).__init__(*args, **kwargs)
+        self.datapaths = {}
+        self.mac_to_port = {}
+        self.rules = RuleLayer()
+        self.arp = ArpGuard(dict(LAB_BINDINGS)) if ARP_ON else None
+        self.model = self._load_model()
+        self.mitigated = {}      # target -> (dpid, expiry)
+        self.monitor_thread = hub.spawn(self._monitor)
+        LOG.info("EdgeGuard up: mode=%s poll=%ss arp=%s model=%s",
+                 MODE, POLL, ARP_ON, bool(self.model))
+
+    def _load_model(self):
+        if MODE == "rules" or joblib is None:
+            return None
+        if not os.path.exists(MODEL_PATH):
+            LOG.warning("no model at %s; running rules-only", MODEL_PATH)
+            return None
+        return joblib.load(MODEL_PATH)
+
+    # ---- switch setup ------------------------------------------------
+    @set_ev_cls(ofp_event.EventOFPSwitchFeatures, CONFIG_DISPATCHER)
+    def switch_features(self, ev):
+        dp = ev.msg.datapath
+        ofp, psr = dp.ofproto, dp.ofproto_parser
+        # table-miss: send to controller
+        self.add_flow(dp, 0, psr.OFPMatch(),
+                      [psr.OFPActionOutput(ofp.OFPP_CONTROLLER,
+                                           ofp.OFPCML_NO_BUFFER)])
+        self._install_meter(dp)
+
+    def add_flow(self, dp, prio, match, actions, timeout=0):
+        ofp, psr = dp.ofproto, dp.ofproto_parser
+        inst = [psr.OFPInstructionActions(ofp.OFPIT_APPLY_ACTIONS, actions)]
+        dp.send_msg(psr.OFPFlowMod(datapath=dp, priority=prio, match=match,
+                                   instructions=inst, idle_timeout=timeout,
+                                   hard_timeout=timeout))
+
+    def _install_meter(self, dp):
+        ofp, psr = dp.ofproto, dp.ofproto_parser
+        try:
+            band = psr.OFPMeterBandDrop(rate=METER_RATE_KBPS, burst_size=0)
+            dp.send_msg(psr.OFPMeterMod(datapath=dp, command=ofp.OFPMC_ADD,
+                                        flags=ofp.OFPMF_KBPS,
+                                        meter_id=METER_ID, bands=[band]))
+        except Exception as e:                     # not all OVS builds have meters
+            LOG.warning("meter unsupported (%s); mitigation will drop only", e)
+
+    @set_ev_cls(ofp_event.EventOFPStateChange, [MAIN_DISPATCHER, DEAD_DISPATCHER])
+    def state_change(self, ev):
+        dp = ev.datapath
+        if ev.state == MAIN_DISPATCHER:
+            self.datapaths[dp.id] = dp
+        elif ev.state == DEAD_DISPATCHER and dp.id in self.datapaths:
+            del self.datapaths[dp.id]
+
+    # ---- packet-in: ARP guard + learning switch ----------------------
+    @set_ev_cls(ofp_event.EventOFPPacketIn, MAIN_DISPATCHER)
+    def packet_in(self, ev):
+        msg = ev.msg
+        dp = msg.datapath
+        ofp, psr = dp.ofproto, dp.ofproto_parser
+        in_port = msg.match["in_port"]
+
+        if self.arp is not None and not self.arp.allow(dp.id, in_port, msg.data):
+            return                                 # dropped by ARP guard
+
+        pkt = packet.Packet(msg.data)
+        eth = pkt.get_protocol(ethernet.ethernet)
+        if eth is None or eth.ethertype == ether_types.ETH_TYPE_LLDP:
+            return
+        self.mac_to_port.setdefault(dp.id, {})
+        self.mac_to_port[dp.id][eth.src] = in_port
+        out_port = self.mac_to_port[dp.id].get(eth.dst, ofp.OFPP_FLOOD)
+        actions = [psr.OFPActionOutput(out_port)]
+        if out_port != ofp.OFPP_FLOOD:
+            self.add_flow(dp, 1, psr.OFPMatch(eth_dst=eth.dst), actions, timeout=30)
+        dp.send_msg(psr.OFPPacketOut(datapath=dp, buffer_id=msg.buffer_id,
+                                     in_port=in_port, actions=actions,
+                                     data=msg.data if msg.buffer_id == ofp.OFP_NO_BUFFER else None))
+
+    # ---- monitor loop: stats -> rules -> ML -> mitigation ------------
+    def _monitor(self):
+        while True:
+            for dp in list(self.datapaths.values()):
+                psr = dp.ofproto_parser
+                dp.send_msg(psr.OFPFlowStatsRequest(dp))
+            self._expire_mitigations()
+            hub.sleep(POLL)
+
+    @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
+    def stats_reply(self, ev):
+        dp = ev.msg.datapath
+        flows = []
+        for st in ev.msg.body:
+            m = st.match
+            src = m.get("ipv4_src"); dst = m.get("ipv4_dst")
+            if not src or not dst:
+                continue
+            flows.append((src, dst, st.packet_count, POLL))
+        if not flows:
+            return
+
+        t0 = time.time()
+        alert = self.rules.evaluate(flows)
+        if not alert:
+            return
+        LOG.info("rule alert: %s", alert)
+
+        if MODE != "rules":                        # stage 1 brake
+            self._apply_meter(dp, alert["target"])
+
+        attack = True
+        if MODE in ("ml", "hybrid") and self.model is not None:
+            attack = self._ml_says_attack(flows, alert)
+
+        if attack:
+            self._drop(dp, alert["target"])
+            LOG.info("MITIGATED %s in %.3fs (%s)", alert["target"],
+                     time.time() - t0, ",".join(alert["reasons"]))
+        else:
+            self._release_meter(dp, alert["target"])
+            LOG.info("released meter on %s (benign)", alert["target"])
+
+    def _ml_says_attack(self, flows, alert):
+        if flow_to_features is None:
+            return True
+        try:
+            feats = flow_to_features(flows, alert)
+            pred = self.model.predict([feats])[0]
+            return int(pred) == 1
+        except Exception as e:
+            LOG.warning("ml inference failed (%s); trusting rule layer", e)
+            return True
+
+    # ---- mitigation --------------------------------------------------
+    def _target_match(self, psr, target):
+        if target and target.endswith("/24"):
+            net = target.split("/")[0]
+            return psr.OFPMatch(eth_type=0x0800, ipv4_dst=(net, "255.255.255.0"))
+        return psr.OFPMatch(eth_type=0x0800, ipv4_dst=target)
+
+    def _apply_meter(self, dp, target):
+        if target is None:
+            return
+        ofp, psr = dp.ofproto, dp.ofproto_parser
+        inst = [psr.OFPInstructionMeter(METER_ID, ofp.OFPIT_METER),
+                psr.OFPInstructionActions(ofp.OFPIT_APPLY_ACTIONS,
+                                          [psr.OFPActionOutput(ofp.OFPP_NORMAL)])]
+        dp.send_msg(psr.OFPFlowMod(datapath=dp, priority=100,
+                                   match=self._target_match(psr, target),
+                                   instructions=inst, idle_timeout=DROP_TIMEOUT))
+
+    def _release_meter(self, dp, target):
+        psr = dp.ofproto_parser
+        dp.send_msg(psr.OFPFlowMod(datapath=dp, command=dp.ofproto.OFPFC_DELETE,
+                                   out_port=dp.ofproto.OFPP_ANY,
+                                   out_group=dp.ofproto.OFPG_ANY,
+                                   match=self._target_match(psr, target)))
+
+    def _drop(self, dp, target):
+        if target is None:
+            return
+        ofp, psr = dp.ofproto, dp.ofproto_parser
+        self.add_flow(dp, 200, self._target_match(psr, target), [], timeout=DROP_TIMEOUT)
+        self.mitigated[target] = (dp.id, time.time() + DROP_TIMEOUT)
+
+    def _expire_mitigations(self):
+        now = time.time()
+        for target, (dpid, expiry) in list(self.mitigated.items()):
+            if now >= expiry:
+                del self.mitigated[target]
+                LOG.info("mitigation on %s expired", target)

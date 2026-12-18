@@ -1,0 +1,9 @@
+# Edge Guard controller + ML pipeline.
+# The controller also needs Ryu and Mininet, which are installed at the
+# system level (see docs/SETUP.md), not via this file.
+scikit-learn>=1.3
+joblib>=1.3
+numpy>=1.24
+matplotlib>=3.7
+scapy>=2.5
+xgboost>=2.0   # optional; the hybrid model falls back to RandomForest without it

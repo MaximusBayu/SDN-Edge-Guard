@@ -1,0 +1,6 @@
+# Mininet CLI demo script:  mininet> source experiments/demo.mn
+# Brings up a victim sink, a background flash crowd, and one SYN burst.
+# Watch the ryu-manager terminal for the "rule alert" and "MITIGATED" lines.
+srv1 python3 traffic/legit.py serve 80 &
+usr1 python3 traffic/legit.py flashcrowd 10.0.0.1 --clients 30 --duration 60 &
+bot1 python3 traffic/attacks.py syn-burst 10.0.0.1 &
