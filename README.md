@@ -98,7 +98,23 @@ flowchart LR
 | `traffic/legit.py` | Background benign traffic and flash crowd |
 | `experiments/run.py` | Runs the scenario matrix, logs metrics to CSV |
 | `experiments/plot.py` | Plots detection latency, FPR, throughput |
+| `dashboard/index.html` | Live monitor page served by the controller at `:8080` |
 | `data/sample/` | A small sample flow-feature CSV and a trained demo model |
+
+## Live dashboard
+
+The controller serves a monitoring page on its WSGI port. Once
+`ryu-manager` is running, open **http://localhost:8080/** — it polls
+`/edgeguard/state` every 2 s and shows real events: alerts and why they
+fired, meters applied, drops with their detection latency, ML releases
+on a flash crowd, ARP blocks, and the active mitigations. When an attack
+is launched the counters and event log update live.
+
+![Edge Guard dashboard](docs/dashboard.png)
+
+*(Shown here with the controller offline, so the page is displaying its
+clearly-labelled sample data. With the controller running, the banner
+disappears and every row is a real controller event.)*
 
 ## Quick start
 

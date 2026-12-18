@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SDN Edge Guard — live monitor</title>
+<style>
+  :root{
+    --bg:#0e1a2b; --panel:#13233a; --line:#24374f; --ink:#eef2f6;
+    --muted:#8ea2b6; --red:#e4572e; --teal:#14a39a; --amber:#f2a541;
+    --blue:#3a6ea5;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;
+       background:var(--bg);color:var(--ink);font-size:14px}
+  header{display:flex;align-items:center;gap:14px;padding:16px 22px;
+         border-bottom:1px solid var(--line);background:var(--panel)}
+  header h1{font-size:18px;margin:0;font-weight:700;letter-spacing:.2px}
+  header .sub{color:var(--muted);font-size:12px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--muted);display:inline-block}
+  .dot.live{background:var(--teal);box-shadow:0 0 0 3px rgba(20,163,154,.2)}
+  .dot.off{background:var(--red)}
+  .pill{margin-left:auto;font-size:12px;color:var(--muted);border:1px solid var(--line);
+        padding:4px 10px;border-radius:999px}
+  .banner{display:none;padding:8px 22px;background:rgba(242,165,65,.15);
+          color:var(--amber);font-size:13px;border-bottom:1px solid var(--line)}
+  .banner.show{display:block}
+  main{padding:20px 22px;max-width:1100px;margin:0 auto}
+  .grid{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:18px}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px}
+  .card .k{font-size:12px;color:var(--muted);margin-bottom:6px}
+  .card .v{font-size:28px;font-weight:700;font-family:Arial,sans-serif}
+  .v.red{color:var(--red)} .v.teal{color:var(--teal)} .v.amber{color:var(--amber)}
+  .row{display:grid;grid-template-columns:1.4fr 1fr;gap:16px}
+  @media(max-width:820px){.grid{grid-template-columns:repeat(2,1fr)}.row{grid-template-columns:1fr}}
+  h2{font-size:13px;text-transform:uppercase;letter-spacing:.6px;color:var(--muted);
+     margin:0 0 10px}
+  .events{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+          overflow:hidden}
+  table{width:100%;border-collapse:collapse;font-size:13px}
+  th,td{text-align:left;padding:9px 12px;border-bottom:1px solid var(--line);white-space:nowrap}
+  th{color:var(--muted);font-weight:600;font-size:11px;text-transform:uppercase}
+  tbody tr:last-child td{border-bottom:none}
+  td.t{color:var(--muted);font-variant-numeric:tabular-nums}
+  .tag{display:inline-block;padding:2px 8px;border-radius:6px;font-size:11px;font-weight:700}
+  .tag.alert{background:rgba(242,165,65,.18);color:var(--amber)}
+  .tag.meter{background:rgba(58,110,165,.2);color:#9cc1ec}
+  .tag.mitigated{background:rgba(228,87,46,.18);color:var(--red)}
+  .tag.released{background:rgba(20,163,154,.18);color:var(--teal)}
+  .tag.arp_block{background:rgba(228,87,46,.18);color:var(--red)}
+  .tag.expired{background:rgba(142,160,182,.18);color:var(--muted)}
+  .meta{display:flex;gap:18px;flex-wrap:wrap;color:var(--muted);font-size:12px;margin-top:10px}
+  .meta b{color:var(--ink);font-weight:600}
+  .mit{padding:10px 12px;border-bottom:1px solid var(--line)}
+  .mit:last-child{border-bottom:none}
+  .mit .tgt{font-weight:700}
+  .empty{color:var(--muted);padding:14px 12px}
+  footer{color:var(--muted);font-size:11px;text-align:center;padding:16px}
+  code{background:#0b1626;padding:1px 6px;border-radius:5px;color:#9cc1ec}
+</style>
+</head>
+<body>
+<header>
+  <span id="dot" class="dot"></span>
+  <div>
+    <h1>SDN Edge Guard</h1>
+    <div class="sub">live detection &amp; mitigation monitor</div>
+  </div>
+  <span class="pill" id="cfg">connecting…</span>
+</header>
+<div class="banner" id="banner"></div>
+
+<main>
+  <div class="grid">
+    <div class="card"><div class="k">Windows analysed</div><div class="v" id="c_windows">—</div></div>
+    <div class="card"><div class="k">Alerts</div><div class="v amber" id="c_alerts">—</div></div>
+    <div class="card"><div class="k">Mitigated</div><div class="v red" id="c_mit">—</div></div>
+    <div class="card"><div class="k">Released (benign)</div><div class="v teal" id="c_rel">—</div></div>
+    <div class="card"><div class="k">ARP blocks</div><div class="v red" id="c_arp">—</div></div>
+  </div>
+
+  <div class="row">
+    <div>
+      <h2>Recent events</h2>
+      <div class="events">
+        <table>
+          <thead><tr><th>Time</th><th>Event</th><th>Target</th><th>Detail</th></tr></thead>
+          <tbody id="events"><tr><td colspan="4" class="empty">Waiting for events…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h2>Active mitigations</h2>
+      <div class="events" id="mits"><div class="empty">None</div></div>
+      <h2 style="margin-top:18px">Last window</h2>
+      <div class="card">
+        <div class="meta" id="window"><span>no data yet</span></div>
+      </div>
+    </div>
+  </div>
+</main>
+
+<footer>
+  Polls <code>/edgeguard/state</code> every 2 s · isolated lab · data comes from the Ryu controller
+</footer>
+
+<script>
+const API = "/edgeguard/state";
+const $ = id => document.getElementById(id);
+let offline = false;
+
+function fmtTime(ts){ const d=new Date(ts*1000);
+  return d.toLocaleTimeString([], {hour12:false}) + "." +
+         String(d.getMilliseconds()).padStart(3,"0").slice(0,2); }
+
+function detail(e){
+  if(e.kind==="alert")   return "rules: "+(e.reasons||[]).join(", ")+
+                                 " · Hsrc "+e.src_entropy+" Hdst "+e.dst_entropy;
+  if(e.kind==="meter")   return "temporary rate-limit applied";
+  if(e.kind==="mitigated")return "dropped · latency "+e.latency_s+"s · "+(e.reasons||[]).join(", ");
+  if(e.kind==="released")return e.note||"meter released";
+  if(e.kind==="arp_block")return e.reason+" · ip "+e.ip+(e.mac?(" mac "+e.mac):"")+" port "+e.port;
+  if(e.kind==="expired") return "drop rule removed";
+  return "";
+}
+
+function render(s){
+  $("c_windows").textContent = s.counters.windows;
+  $("c_alerts").textContent  = s.counters.alerts;
+  $("c_mit").textContent     = s.counters.mitigations;
+  $("c_rel").textContent     = s.counters.releases;
+  $("c_arp").textContent     = s.counters.arp_violations;
+
+  const c = s.config;
+  $("cfg").textContent = `mode=${c.mode} · poll=${c.poll_s}s · arp=${c.arp_guard?"on":"off"}`
+                         + ` · model=${c.model_loaded?"loaded":"none"} · switches=${c.switches}`;
+
+  const tb = $("events");
+  const evs = (s.events||[]).slice().reverse();
+  if(!evs.length){ tb.innerHTML = '<tr><td colspan="4" class="empty">No events yet</td></tr>'; }
+  else {
+    tb.innerHTML = evs.map(e =>
+      `<tr><td class="t">${fmtTime(e.ts)}</td>`+
+      `<td><span class="tag ${e.kind}">${e.kind}</span></td>`+
+      `<td>${e.target||e.ip||"—"}</td>`+
+      `<td>${detail(e)}</td></tr>`).join("");
+  }
+
+  const m = $("mits");
+  if(!(s.active_mitigations||[]).length){ m.innerHTML = '<div class="empty">None</div>'; }
+  else {
+    m.innerHTML = s.active_mitigations.map(a =>
+      `<div class="mit"><span class="tgt">${a.target}</span>`+
+      ` <span class="t" style="color:var(--muted)">· ${a.seconds_left}s left</span></div>`).join("");
+  }
+
+  const w = s.last_window||{};
+  $("window").innerHTML = (w.n_flows===undefined)
+    ? "<span>no data yet</span>"
+    : [`status <b>${w.status||"—"}</b>`, `flows <b>${w.n_flows}</b>`,
+       `src <b>${w.n_src}</b>`, `dst <b>${w.n_dst}</b>`,
+       `<b>${w.total_pps}</b> pps`,
+       (w.src_entropy!==undefined?`Hsrc <b>${w.src_entropy}</b>`:""),
+       (w.dst_entropy!==undefined?`Hdst <b>${w.dst_entropy}</b>`:"")]
+      .filter(Boolean).map(x=>`<span>${x}</span>`).join("");
+}
+
+function setLive(live){
+  $("dot").className = "dot " + (live?"live":"off");
+  const b = $("banner");
+  if(live){ b.className="banner"; }
+  else { b.className="banner show";
+    b.textContent = "Controller offline — showing sample data for layout only. "
+                  + "Start the controller (ryu-manager controller/edge_guard.py) for live events."; }
+}
+
+async function tick(){
+  try{
+    const r = await fetch(API, {cache:"no-store"});
+    if(!r.ok) throw new Error(r.status);
+    const s = await r.json();
+    offline=false; setLive(true); render(s);
+  }catch(e){
+    if(!offline){ offline=true; setLive(false); render(DEMO); }
+  }
+}
+
+// Clearly-labelled placeholder so the page is not blank when the
+// controller is not running. The offline banner marks it as sample data.
+const T = Date.now()/1000;
+const DEMO = {
+  now:T, uptime_s:0,
+  config:{mode:"hybrid",poll_s:5,arp_guard:true,model_loaded:true,switches:2},
+  counters:{windows:42,alerts:5,mitigations:3,releases:1,arp_violations:2},
+  last_window:{status:"alert",n_flows:410,n_src:260,n_dst:4,total_pps:8200,
+               src_entropy:0.91,dst_entropy:0.22},
+  active_mitigations:[{target:"10.0.0.1",seconds_left:21.0}],
+  events:[
+    {kind:"alert",ts:T-20,target:"10.0.0.1",reasons:["dst_pps","dst_entropy_low"],src_entropy:0.91,dst_entropy:0.22},
+    {kind:"meter",ts:T-20,target:"10.0.0.1"},
+    {kind:"mitigated",ts:T-19,target:"10.0.0.1",reasons:["dst_pps"],latency_s:0.42},
+    {kind:"alert",ts:T-12,target:"10.0.0.0/24",reasons:["subnet_pps"],src_entropy:0.88,dst_entropy:0.75},
+    {kind:"mitigated",ts:T-12,target:"10.0.0.0/24",reasons:["subnet_pps"],latency_s:0.51},
+    {kind:"arp_block",ts:T-6,reason:"arp_spoof",ip:"10.0.0.1",mac:"00:00:00:00:00:09",port:7},
+    {kind:"released",ts:T-3,target:"10.0.0.2",note:"ML classified as benign (flash crowd)"}
+  ]
+};
+
+tick(); setInterval(tick, 2000);
+</script>
+</body>
+</html>

@@ -8,6 +8,10 @@ Orchestrates the five modules:
   5. ARP guard             (controller/arp_guard.py)
 
 Run:  ryu-manager controller/edge_guard.py
+Then open the live dashboard at http://localhost:8080/ (JSON at
+/edgeguard/state). The dashboard shows real controller events; it is not
+a mockup.
+
 Env:
   EG_POLL      stats poll interval in seconds (default 5)
   EG_MODEL     path to joblib model (default ml/model.joblib; optional)
@@ -19,6 +23,7 @@ Defensive lab controller; see README.
 import os
 import time
 import logging
+from collections import deque
 
 from ryu.base import app_manager
 from ryu.controller import ofp_event
@@ -27,9 +32,14 @@ from ryu.controller.handler import (CONFIG_DISPATCHER, MAIN_DISPATCHER,
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib import hub
 from ryu.lib.packet import packet, ethernet, ether_types
+from ryu.app.wsgi import ControllerBase, WSGIApplication, route
+from webob import Response
 
 from detector import RuleLayer, subnet24
 from arp_guard import ArpGuard
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DASHBOARD_HTML = os.path.join(HERE, "..", "dashboard", "index.html")
 
 try:
     from ml.features import flow_to_features
@@ -57,6 +67,7 @@ LAB_BINDINGS = {
 
 class EdgeGuard(app_manager.RyuApp):
     OFP_VERSIONS = [ofproto_v1_3.OFP_VERSION]
+    _CONTEXTS = {"wsgi": WSGIApplication}
 
     def __init__(self, *args, **kwargs):
         super(EdgeGuard, self).__init__(*args, **kwargs)
@@ -66,9 +77,44 @@ class EdgeGuard(app_manager.RyuApp):
         self.arp = ArpGuard(dict(LAB_BINDINGS)) if ARP_ON else None
         self.model = self._load_model()
         self.mitigated = {}      # target -> (dpid, expiry)
+
+        # Dashboard state.
+        self.started = time.time()
+        self.events = deque(maxlen=200)      # recent events, newest last
+        self.counters = {"windows": 0, "alerts": 0, "mitigations": 0,
+                         "releases": 0, "arp_violations": 0}
+        self.last_window = {}                # summary of the most recent window
+        self._arp_seen = 0                   # how many ARP violations reported
+
+        wsgi = kwargs["wsgi"]
+        wsgi.register(EdgeGuardREST, {"edge_guard_app": self})
+
         self.monitor_thread = hub.spawn(self._monitor)
         LOG.info("EdgeGuard up: mode=%s poll=%ss arp=%s model=%s",
                  MODE, POLL, ARP_ON, bool(self.model))
+        LOG.info("dashboard: http://localhost:8080/  (API /edgeguard/state)")
+
+    # ---- dashboard state ---------------------------------------------
+    def _event(self, kind, **data):
+        data.update(kind=kind, ts=time.time())
+        self.events.append(data)
+
+    def snapshot(self):
+        """Everything the dashboard needs, as plain JSON-able data."""
+        now = time.time()
+        return {
+            "now": now,
+            "uptime_s": round(now - self.started, 1),
+            "config": {"mode": MODE, "poll_s": POLL, "arp_guard": ARP_ON,
+                       "model_loaded": bool(self.model),
+                       "switches": len(self.datapaths)},
+            "counters": dict(self.counters),
+            "last_window": self.last_window,
+            "active_mitigations": [
+                {"target": t, "seconds_left": round(exp - now, 1)}
+                for t, (_dp, exp) in self.mitigated.items()],
+            "events": list(self.events)[-60:],
+        }
 
     def _load_model(self):
         if MODE == "rules" or joblib is None:
@@ -146,7 +192,20 @@ class EdgeGuard(app_manager.RyuApp):
                 psr = dp.ofproto_parser
                 dp.send_msg(psr.OFPFlowStatsRequest(dp))
             self._expire_mitigations()
+            self._drain_arp_violations()
             hub.sleep(POLL)
+
+    def _drain_arp_violations(self):
+        """Turn new ARP-guard violations into dashboard events."""
+        if self.arp is None:
+            return
+        vios = self.arp.violations
+        while self._arp_seen < len(vios):
+            reason, ip, mac, dpid, port = vios[self._arp_seen]
+            self._arp_seen += 1
+            self.counters["arp_violations"] += 1
+            self._event("arp_block", reason=reason, ip=ip, mac=mac,
+                        dpid=dpid, port=port)
 
     @set_ev_cls(ofp_event.EventOFPFlowStatsReply, MAIN_DISPATCHER)
     def stats_reply(self, ev):
@@ -162,24 +221,49 @@ class EdgeGuard(app_manager.RyuApp):
             return
 
         t0 = time.time()
+        self.counters["windows"] += 1
+        self.last_window = {
+            "n_flows": len(flows),
+            "n_src": len({f[0] for f in flows}),
+            "n_dst": len({f[1] for f in flows}),
+            "total_pps": round(sum(f[2] for f in flows) / POLL, 1),
+        }
         alert = self.rules.evaluate(flows)
         if not alert:
+            self.last_window["status"] = "clear"
             return
         LOG.info("rule alert: %s", alert)
+        self.counters["alerts"] += 1
+        self.last_window["status"] = "alert"
+        self.last_window.update(src_entropy=alert["src_entropy"],
+                                dst_entropy=alert["dst_entropy"])
+        self._event("alert", target=alert["target"], reasons=alert["reasons"],
+                    src_entropy=alert["src_entropy"],
+                    dst_entropy=alert["dst_entropy"],
+                    hot_dst_pps=alert["hot_dst_pps"],
+                    hot_subnet_pps=alert["hot_subnet_pps"])
 
         if MODE != "rules":                        # stage 1 brake
             self._apply_meter(dp, alert["target"])
+            self._event("meter", target=alert["target"])
 
         attack = True
         if MODE in ("ml", "hybrid") and self.model is not None:
             attack = self._ml_says_attack(flows, alert)
 
         if attack:
+            latency = time.time() - t0
             self._drop(dp, alert["target"])
+            self.counters["mitigations"] += 1
+            self._event("mitigated", target=alert["target"],
+                        reasons=alert["reasons"], latency_s=round(latency, 3))
             LOG.info("MITIGATED %s in %.3fs (%s)", alert["target"],
-                     time.time() - t0, ",".join(alert["reasons"]))
+                     latency, ",".join(alert["reasons"]))
         else:
             self._release_meter(dp, alert["target"])
+            self.counters["releases"] += 1
+            self._event("released", target=alert["target"],
+                        note="ML classified as benign (flash crowd)")
             LOG.info("released meter on %s (benign)", alert["target"])
 
     def _ml_says_attack(self, flows, alert):
@@ -230,4 +314,29 @@ class EdgeGuard(app_manager.RyuApp):
         for target, (dpid, expiry) in list(self.mitigated.items()):
             if now >= expiry:
                 del self.mitigated[target]
+                self._event("expired", target=target)
                 LOG.info("mitigation on %s expired", target)
+
+
+class EdgeGuardREST(ControllerBase):
+    """Serves the dashboard page and its JSON API on the Ryu WSGI port (8080)."""
+
+    def __init__(self, req, link, data, **config):
+        super(EdgeGuardREST, self).__init__(req, link, data, **config)
+        self.app = data["edge_guard_app"]
+
+    @route("eg", "/edgeguard/state", methods=["GET"])
+    def state(self, req, **kwargs):
+        import json
+        body = json.dumps(self.app.snapshot())
+        return Response(content_type="application/json; charset=utf-8",
+                        body=body.encode("utf-8"))
+
+    @route("eg", "/", methods=["GET"])
+    def index(self, req, **kwargs):
+        try:
+            with open(DASHBOARD_HTML, "rb") as fh:
+                return Response(content_type="text/html; charset=utf-8",
+                                body=fh.read())
+        except OSError:
+            return Response(status=404, body=b"dashboard/index.html not found")

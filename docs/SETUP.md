@@ -39,6 +39,10 @@ sudo python3 topology/edge_guard_topo.py
 mininet> source experiments/demo.mn
 ```
 
+Open the live dashboard at **http://localhost:8080/** while the demo
+runs — the counters and event log update as the attack hits and the
+defense reacts.
+
 Watch terminal A for `rule alert:` then `MITIGATED`. Try the ARP guard:
 
 ```bash
