@@ -30,15 +30,58 @@ A fifth module, the **ARP guard**, validates every ARP packet against
 an IP–MAC–port binding table (like Dynamic ARP Inspection) and applies
 BCP38-style source-address checks.
 
+### Architecture
+
+The data plane (a Mininet network of users, attackers, and victim
+servers) is forwarded by Open vSwitch. The controller watches it over
+two channels — flow statistics and ARP/packet-in — and pushes back
+meter, drop, and ARP-block rules.
+
+```mermaid
+flowchart TB
+    subgraph DP["Data plane: Mininet / Open vSwitch"]
+        direction LR
+        U["Users +<br/>flash crowd"]
+        A["Attackers"]
+        E["OVS edge"]
+        K["OVS core"]
+        V["Victim /24<br/>servers"]
+        U --> E
+        A --> E
+        E --> K --> V
+    end
+    subgraph CP["Ryu controller: SDN Edge Guard"]
+        direction LR
+        M1["1 . Flow-stats collector"]
+        M2["2 . Rule layer<br/>rate + entropy"]
+        M3["3 . ML confirm<br/>RF / XGBoost"]
+        M4["4 . Mitigation<br/>meter then drop"]
+        M5["5 . ARP guard<br/>IP-MAC-port + BCP38"]
+        M1 --> M2 --> M3 --> M4
+    end
+    E -. "flow stats + ARP packet-in" .-> M1
+    E -. "ARP packet-in" .-> M5
+    M4 -. "meter / drop rules" .-> E
+    M5 -. "drop spoofed ARP / IP" .-> E
 ```
-        ┌─────────────────────── Ryu controller ───────────────────────┐
-        │ 1 flow-stats → 2 rule layer → 3 ML confirm → 4 mitigation     │
-        │                      5 ARP guard                              │
-        └───────────────▲───────────────────────────┬──────────────────┘
-          flow stats / ARP packet-in        meter / drop rules
-        ┌───────────────┴───────────────────────────▼──────────────────┐
-   users + ──► [ OVS edge ] ──────────────► [ OVS core ] ──► victim /24
-   attackers                                                 servers
+
+### Two-stage detection and mitigation
+
+The rule layer reacts in one polling interval by applying a temporary
+rate limit (the "brake"), then the ML model confirms before anything is
+dropped — so a legitimate flash crowd gets the meter released instead of
+being blocked.
+
+```mermaid
+flowchart LR
+    S["Collect flow stats<br/>every N seconds"] --> R{"Rate or entropy<br/>over threshold?"}
+    R -- no --> S
+    R -- yes --> M["Apply temporary<br/>rate-limit (meter)"]
+    M --> ML{"ML confirm:<br/>attack?"}
+    ML -- yes --> D["Drop at ingress<br/>(timed rule)"]
+    ML -- "no: flash crowd" --> REL["Release meter"]
+    D --> W["Watch; remove rule<br/>when attack stops"]
+    REL --> S
 ```
 
 ## Layout
