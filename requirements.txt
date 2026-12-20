@@ -8,3 +8,4 @@ matplotlib>=3.7
 scapy>=2.5
 xgboost>=2.0   # optional; the hybrid model falls back to RandomForest without it
 webob>=1.8   # dashboard API (Ryu already depends on it)
+psutil>=5.9   # controller CPU sampling in experiments/run.py

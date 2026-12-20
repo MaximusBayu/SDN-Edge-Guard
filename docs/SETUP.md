@@ -64,18 +64,35 @@ For the real project, replace the synthetic sample with features
 extracted from your own lab captures and from CIC-DDoS2019 /
 CICIoT2023.
 
-## 4. Run the experiment matrix
+## 4. Run the experiment matrix (measured results)
+
+This runs the full matrix end to end — it restarts the controller with
+each configuration, builds the network, drives three timed phases
+(baseline, flash crowd, attack), and writes measured metrics to a CSV.
+It needs root (Mininet) and the venv's Python so Ryu is importable:
 
 ```bash
-python3 experiments/run.py --dry-run          # print the plan
-sudo python3 experiments/run.py --net          # run it (wire run_case first)
+pip install psutil                             # for controller CPU sampling
+python3 experiments/run.py --dry-run           # print the 26-case plan
+sudo -E ~/ryu-venv/bin/python experiments/run.py --out data/results.csv
 python3 experiments/plot.py --data data/results.csv
 ```
 
-`run_case()` in `experiments/run.py` is the one hook to finish: start
-traffic on the Mininet hosts, read the controller log for the alert and
-mitigation timestamps, and compute the metrics. It is left open so it
-can use your Mininet `net` objects directly.
+`sudo -E` keeps your environment (so the venv and `RYU_MANAGER` are
+found). Set `RYU_MANAGER=~/ryu-venv/bin/ryu-manager` if `ryu-manager`
+is not on root's PATH. The whole matrix takes roughly 30 minutes.
+
+Metrics come from the controller's own JSON API, phase by phase:
+
+| Column | Meaning |
+|--------|---------|
+| `detected`, `detection_latency_s`, `mitigation_latency_s` | did it catch the attack, and how fast (attack start → alert / drop) |
+| `fpr_baseline`, `fpr_flashcrowd` | drops during benign / flash-crowd phases — should be 0 |
+| `legit_throughput_pct` | legit request success during the attack vs baseline |
+| `controller_cpu_pct` | mean CPU of the Ryu process during the attack |
+| `arp_blocked` / `arp_total` | spoofed ARP packets blocked (arp_poison scenario) |
+
+These are the numbers for the final report's results section.
 
 ## Environment variables
 

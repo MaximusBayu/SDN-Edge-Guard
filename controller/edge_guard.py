@@ -21,9 +21,17 @@ Env:
 Defensive lab controller; see README.
 """
 import os
+import sys
 import time
 import logging
 from collections import deque
+
+# Make `from detector ...`, `from arp_guard ...` and `from ml.features ...`
+# work no matter what directory ryu-manager is launched from.
+_HERE = os.path.dirname(os.path.abspath(__file__))
+for _p in (_HERE, os.path.dirname(_HERE)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 from ryu.base import app_manager
 from ryu.controller import ofp_event

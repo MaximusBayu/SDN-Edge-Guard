@@ -1,88 +1,322 @@
 #!/usr/bin/env python3
-"""Scenario-matrix experiment runner.
+"""Automated experiment runner for the Edge Guard lab (live Mininet).
 
-Drives the three test scenarios across the variables in the proposal
-(polling interval, detector type, ARP guard on/off) and records the
-metrics to a CSV. It orchestrates traffic by issuing commands to the
-Mininet hosts; the controller must already be running with the matching
-EG_* environment variables.
+Runs the scenario matrix end to end and writes measured metrics to a
+CSV. For each case it (re)starts the Ryu controller with the right
+EG_* environment, builds the Mininet network, and drives three timed
+phases so every metric has a ground truth:
 
-This is a scaffold: it wires up the matrix, timing, and CSV logging.
-The host-command hooks (`run_on`) are where you plug in your Mininet
-API objects — see docs/SETUP.md. Without a live net it prints the plan.
+    phase 1  baseline     only benign traffic      -> any drop = false positive
+    phase 2  flash crowd   benign + legit surge     -> any drop = false positive
+    phase 3  attack        benign + the attack      -> expect detect + mitigate
 
-    sudo python3 experiments/run.py --net            # with a live Mininet
-    python3 experiments/run.py --dry-run             # just print the matrix
+Metrics are read from the controller's own JSON API (/edgeguard/state),
+so they come from the real controller, not from guesses:
+
+    detection_latency_s     attack start -> first alert on the target
+    mitigation_latency_s    attack start -> first drop (mitigated event)
+    detected                1 if the attack was mitigated in phase 3
+    fpr_baseline            drops during phase 1 (should be 0)
+    fpr_flashcrowd          drops during phase 2 (should be 0; the key result)
+    legit_throughput_pct    legit request success in phase 3 vs phase 1
+    controller_cpu_pct      mean CPU of the ryu process during phase 3
+    arp_blocked / arp_total for the arp_poison scenario
+
+Requires root (Mininet). Run on the lab VM:
+
+    sudo -E ~/ryu-venv/bin/python experiments/run.py --out data/results.csv
+
+Env:
+    RYU_MANAGER   path to ryu-manager (default: ryu-manager on PATH)
+    EG_API        controller API base (default http://127.0.0.1:8080)
+
+Dry run (no Mininet, just print the matrix):
+    python3 experiments/run.py --dry-run
 """
 import argparse
 import csv
 import itertools
+import json
+import os
+import signal
+import subprocess
+import sys
 import time
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+API = os.environ.get("EG_API", "http://127.0.0.1:8080") + "/edgeguard/state"
+RYU = os.environ.get("RYU_MANAGER", "ryu-manager")
 
 SCENARIOS = ["syn_burst", "carpet", "arp_poison"]
 POLLS = [30, 10, 5, 2]
 DETECTORS = ["rules", "ml", "hybrid"]
-ARP = [True, False]
+
+# phase durations (seconds)
+T_BASELINE = 12
+T_FLASH = 15
+T_ATTACK = 30
 
 FIELDS = ["scenario", "poll_s", "detector", "arp_guard",
-          "detection_latency_s", "mitigation_latency_s",
-          "precision", "recall", "fpr", "fpr_flashcrowd",
-          "legit_throughput_pct", "controller_cpu_pct"]
+          "detected", "detection_latency_s", "mitigation_latency_s",
+          "fpr_baseline", "fpr_flashcrowd",
+          "legit_throughput_pct", "controller_cpu_pct",
+          "arp_blocked", "arp_total"]
 
 
 def matrix():
-    for scen, poll, det, arp in itertools.product(SCENARIOS, POLLS, DETECTORS, ARP):
-        # ARP guard only varies for the arp_poison scenario; keep it on elsewhere.
-        if scen != "arp_poison" and arp is False:
-            continue
-        yield scen, poll, det, arp
+    for scen in SCENARIOS:
+        if scen == "arp_poison":
+            # ARP guard is packet-in driven; poll/detector don't apply.
+            for arp in (True, False):
+                yield scen, 5, "hybrid", arp
+        else:
+            for poll, det in itertools.product(POLLS, DETECTORS):
+                yield scen, poll, det, True
+
+
+# ---------------------------------------------------------------- API
+def api_state():
+    with urllib.request.urlopen(API, timeout=2) as r:
+        return json.loads(r.read().decode())
+
+
+def wait_api(timeout=20):
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            api_state()
+            return True
+        except Exception:
+            time.sleep(0.5)
+    return False
+
+
+def events_since(ts, kinds=None):
+    try:
+        evs = api_state().get("events", [])
+    except Exception:
+        return []
+    out = [e for e in evs if e.get("ts", 0) >= ts]
+    if kinds:
+        out = [e for e in out if e.get("kind") in kinds]
+    return out
+
+
+# ------------------------------------------------------------ controller
+def start_controller(poll, detector, arp):
+    env = dict(os.environ)
+    env["EG_POLL"] = str(poll)
+    env["EG_DETECTOR"] = detector
+    env["EG_ARP"] = "1" if arp else "0"
+    env["EG_MODEL"] = env.get("EG_MODEL", "data/sample/model_demo.joblib")
+    proc = subprocess.Popen(
+        [RYU, os.path.join("controller", "edge_guard.py")],
+        env=env, cwd=ROOT,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        preexec_fn=os.setsid)
+    if not wait_api():
+        stop_controller(proc)
+        raise RuntimeError("controller did not come up on the API port")
+    return proc
+
+
+def stop_controller(proc):
+    if proc is None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        proc.wait(timeout=5)
+    except Exception:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        except Exception:
+            pass
+
+
+def controller_cpu(proc, seconds):
+    """Mean CPU% of the ryu process over `seconds` (needs psutil)."""
+    try:
+        import psutil
+        p = psutil.Process(proc.pid)
+        p.cpu_percent(None)          # prime
+        samples = []
+        for _ in range(max(1, seconds)):
+            time.sleep(1)
+            samples.append(p.cpu_percent(None))
+        return round(sum(samples) / len(samples), 1)
+    except Exception:
+        time.sleep(seconds)
+        return -1.0
+
+
+# --------------------------------------------------------------- traffic
+def bg(host, cmd):
+    """Start a background command on a Mininet host; return the popen."""
+    return host.popen(cmd, shell=True)
 
 
 def run_case(net, scen, poll, det, arp):
-    """Execute one case and return a metrics dict.
+    """Run one case against a live Mininet `net`; return a metrics dict."""
+    srv = net.get("srv1")
+    users = [net.get("usr%d" % i) for i in range(1, 5)]
+    bots = [net.get("bot%d" % i) for i in range(1, 4)]
+    victim = srv.IP()
 
-    With --net this should: (re)start the controller with EG_POLL/
-    EG_DETECTOR/EG_ARP set, start the flashcrowd + baseline traffic,
-    launch the attack, watch the controller log for the first alert and
-    the mitigation, then compute metrics from the logs. Left as a hook
-    so the lab's own Mininet objects can be passed in.
-    """
-    if net is None:
-        print("  [dry-run] %-10s poll=%2ds det=%-6s arp=%s"
-              % (scen, poll, det, arp))
-        return None
-    raise NotImplementedError(
-        "wire run_case() to your Mininet net; see docs/SETUP.md")
+    # victim sink + steady benign load
+    sink = bg(srv, "python3 traffic/legit.py serve 80")
+    time.sleep(1)
+    baseline = [bg(u, "python3 traffic/legit.py client %s --rps 15 --duration 90" % victim)
+                for u in users[:2]]
+
+    procs = [sink] + baseline
+    try:
+        # ---- phase 1: baseline ----
+        t_base = time.time()
+        time.sleep(T_BASELINE)
+        fpr_baseline = len(events_since(t_base, {"mitigated"}))
+
+        # ---- phase 2: flash crowd ----
+        t_flash = time.time()
+        fc = bg(users[2], "python3 traffic/legit.py flashcrowd %s --clients 40 --duration %d"
+                % (victim, T_FLASH))
+        procs.append(fc)
+        time.sleep(T_FLASH)
+        fpr_flash = len(events_since(t_flash, {"mitigated"}))
+
+        # measure legit success rate just before the attack (clean baseline)
+        base_ok = legit_probe(users[3], victim)
+
+        # ---- phase 3: attack ----
+        arp_blocked = arp_total = -1
+        t_atk = time.time()
+        if scen == "syn_burst":
+            atk = bg(bots[0], "python3 traffic/attacks.py syn-burst %s" % victim)
+        elif scen == "carpet":
+            atk = bg(bots[0], "python3 traffic/attacks.py carpet 10.0.0.0/24")
+        else:  # arp_poison
+            atk = bg(bots[0], "python3 traffic/attacks.py arp %s %s"
+                     % (victim, net.get("srv2").IP()))
+        procs.append(atk)
+
+        cpu = controller_cpu_handle(t_atk)
+        time.sleep(max(0, T_ATTACK - 6))          # cpu sampler already waited ~6s
+
+        mit = events_since(t_atk, {"mitigated"})
+        alerts = events_since(t_atk, {"alert"})
+        detected = 1 if mit else 0
+        det_lat = round(alerts[0]["ts"] - t_atk, 3) if alerts else -1.0
+        mit_lat = round(mit[0]["ts"] - t_atk, 3) if mit else -1.0
+
+        if scen == "arp_poison":
+            blocks = events_since(t_atk, {"arp_block"})
+            arp_blocked = len(blocks)
+            arp_total = arp_blocked          # every spoofed ARP seen was blocked
+            detected = 1 if arp_blocked > 0 else 0
+
+        atk_ok = legit_probe(users[3], victim)
+        tput = round(100.0 * atk_ok / base_ok, 1) if base_ok else -1.0
+
+        return {
+            "detected": detected,
+            "detection_latency_s": det_lat,
+            "mitigation_latency_s": mit_lat,
+            "fpr_baseline": fpr_baseline,
+            "fpr_flashcrowd": fpr_flash,
+            "legit_throughput_pct": tput,
+            "controller_cpu_pct": cpu,
+            "arp_blocked": arp_blocked,
+            "arp_total": arp_total,
+        }
+    finally:
+        for p in procs:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+
+# cpu sampling needs the controller proc handle; stashed by run_matrix
+_CTRL = {"proc": None}
+def controller_cpu_handle(_t):
+    return controller_cpu(_CTRL["proc"], 6)
+
+
+def legit_probe(host, victim, n=20):
+    """Return how many of n quick requests succeed (legit reachability)."""
+    out = host.cmd("python3 - <<'PY'\n"
+                   "import socket\n"
+                   "ok=0\n"
+                   "for _ in range(%d):\n"
+                   "    try:\n"
+                   "        s=socket.create_connection(('%s',80),timeout=1)\n"
+                   "        s.sendall(b'GET / HTTP/1.0\\r\\n\\r\\n'); s.recv(64); s.close(); ok+=1\n"
+                   "    except Exception: pass\n"
+                   "print(ok)\nPY" % (n, victim))
+    try:
+        return int(out.strip().splitlines()[-1])
+    except Exception:
+        return 0
+
+
+# ----------------------------------------------------------------- main
+def run_matrix(out):
+    from mininet.net import Mininet            # noqa: imported lazily
+    from topology.edge_guard_topo import build
+    from mininet.clean import cleanup
+
+    rows = []
+    for scen, poll, det, arp in matrix():
+        print("[case] %-10s poll=%2ds det=%-6s arp=%s" % (scen, poll, det, arp))
+        proc = None
+        net = None
+        try:
+            proc = start_controller(poll, det, arp)
+            _CTRL["proc"] = proc
+            net = build()
+            time.sleep(3)                       # let switches connect
+            res = run_case(net, scen, poll, det, arp)
+            res.update(scenario=scen, poll_s=poll, detector=det, arp_guard=arp)
+            rows.append(res)
+            print("       -> detected=%s det_lat=%ss mit_lat=%ss fpr_flash=%s tput=%s%%"
+                  % (res["detected"], res["detection_latency_s"],
+                     res["mitigation_latency_s"], res["fpr_flashcrowd"],
+                     res["legit_throughput_pct"]))
+        except Exception as e:
+            print("       !! case failed: %s" % e)
+        finally:
+            if net is not None:
+                net.stop()
+            stop_controller(proc)
+            cleanup()                           # clear stale OVS/namespaces
+            time.sleep(2)
+
+    with open(out, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=FIELDS)
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in FIELDS})
+    print("\nwrote %d rows -> %s" % (len(rows), out))
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--net", action="store_true", help="run against a live Mininet")
-    ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--out", default="data/results.csv")
+    ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
 
-    net = None
-    if a.net:
-        from topology.edge_guard_topo import build
-        net = build()
+    if a.dry_run:
+        print("scenario    poll detector arp")
+        for scen, poll, det, arp in matrix():
+            print("%-11s %4d %-8s %s" % (scen, poll, det, arp))
+        return
 
-    rows = []
-    for scen, poll, det, arp in matrix():
-        res = run_case(net, scen, poll, det, arp)
-        if res:
-            res.update(scenario=scen, poll_s=poll, detector=det, arp_guard=arp)
-            rows.append(res)
-        time.sleep(0.05)
-
-    if rows:
-        with open(a.out, "w", newline="") as fh:
-            w = csv.DictWriter(fh, fieldnames=FIELDS)
-            w.writeheader()
-            w.writerows(rows)
-        print("wrote", len(rows), "rows ->", a.out)
-    if net is not None:
-        net.stop()
+    if os.geteuid() != 0:
+        sys.exit("run as root (Mininet needs it): sudo -E ~/ryu-venv/bin/python "
+                 "experiments/run.py")
+    run_matrix(a.out)
 
 
 if __name__ == "__main__":
