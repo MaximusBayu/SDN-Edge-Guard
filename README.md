@@ -116,6 +116,13 @@ is launched the counters and event log update live.
 clearly-labelled sample data. With the controller running, the banner
 disappears and every row is a real controller event.)*
 
+## How it works
+
+See [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) for a module-by-module
+walkthrough of the code — how a packet becomes an alert, the two-stage
+brake-then-decide mitigation, the ARP guard, and how the experiment
+harness produces the measured numbers.
+
 ## Quick start
 
 See [`docs/SETUP.md`](docs/SETUP.md) for the full VM setup. In short:
