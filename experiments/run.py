@@ -54,13 +54,17 @@ SCENARIOS = ["syn_burst", "carpet", "arp_poison"]
 POLLS = [30, 10, 5, 2]
 DETECTORS = ["rules", "ml", "hybrid"]
 
-# phase durations (seconds)
-T_BASELINE = 12
-T_FLASH = 15
+# phase durations (seconds). Long enough that even a 30 s poll sees a
+# couple of windows per phase.
+T_BASELINE = 16
+T_FLASH = 16
 T_ATTACK = 30
+WARMUP = 12                  # controller threshold calibration, within baseline
+REPEATS = int(os.environ.get("EG_REPEATS", "3"))
 
-FIELDS = ["scenario", "poll_s", "detector", "arp_guard",
-          "detected", "detection_latency_s", "mitigation_latency_s",
+FIELDS = ["scenario", "poll_s", "detector", "arp_guard", "repeats",
+          "detection_rate", "rule_fire_rate", "ml_release_rate",
+          "detection_latency_s", "mitigation_latency_s",
           "fpr_baseline", "fpr_flashcrowd",
           "legit_throughput_pct", "controller_cpu_pct",
           "arp_blocked", "arp_total"]
@@ -112,6 +116,7 @@ def start_controller(poll, detector, arp):
     env["EG_DETECTOR"] = detector
     env["EG_ARP"] = "1" if arp else "0"
     env["EG_MODEL"] = env.get("EG_MODEL", "data/sample/model_demo.joblib")
+    env["EG_WARMUP"] = str(WARMUP)          # calibrate thresholds on benign baseline
     proc = subprocess.Popen(
         [RYU, os.path.join("controller", "edge_guard.py")],
         env=env, cwd=ROOT,
@@ -172,11 +177,17 @@ def run_case(net, scen, poll, det, arp):
                 for u in users[:2]]
 
     procs = [sink] + baseline
+    # false positives are counted as a RATE: drops / windows in the phase.
+    win = lambda dur: max(1, round(dur / poll))
     try:
-        # ---- phase 1: baseline ----
+        # ---- phase 1: baseline (also the controller's calibration window) ----
         t_base = time.time()
-        time.sleep(T_BASELINE)
-        fpr_baseline = len(events_since(t_base, {"mitigated"}))
+        time.sleep(T_BASELINE - 4)
+        # measure the clean legit success rate HERE, during calm baseline,
+        # not after the flash crowd (which left the server saturated before).
+        base_ok = legit_probe(users[3], victim)
+        time.sleep(4)
+        fpr_baseline = round(len(events_since(t_base, {"mitigated"})) / win(T_BASELINE), 3)
 
         # ---- phase 2: flash crowd ----
         t_flash = time.time()
@@ -184,10 +195,7 @@ def run_case(net, scen, poll, det, arp):
                 % (victim, T_FLASH))
         procs.append(fc)
         time.sleep(T_FLASH)
-        fpr_flash = len(events_since(t_flash, {"mitigated"}))
-
-        # measure legit success rate just before the attack (clean baseline)
-        base_ok = legit_probe(users[3], victim)
+        fpr_flash = round(len(events_since(t_flash, {"mitigated"})) / win(T_FLASH), 3)
 
         # ---- phase 3: attack ----
         arp_blocked = arp_total = -1
@@ -206,6 +214,9 @@ def run_case(net, scen, poll, det, arp):
 
         mit = events_since(t_atk, {"mitigated"})
         alerts = events_since(t_atk, {"alert"})
+        released = events_since(t_atk, {"released"})
+        rule_fired = 1 if alerts else 0
+        ml_released = 1 if (released and not mit) else 0
         detected = 1 if mit else 0
         det_lat = round(alerts[0]["ts"] - t_atk, 3) if alerts else -1.0
         mit_lat = round(mit[0]["ts"] - t_atk, 3) if mit else -1.0
@@ -215,12 +226,16 @@ def run_case(net, scen, poll, det, arp):
             arp_blocked = len(blocks)
             arp_total = arp_blocked          # every spoofed ARP seen was blocked
             detected = 1 if arp_blocked > 0 else 0
+            rule_fired = detected
 
         atk_ok = legit_probe(users[3], victim)
         tput = round(100.0 * atk_ok / base_ok, 1) if base_ok else -1.0
+        tput = min(tput, 100.0) if tput >= 0 else tput   # cap: can't exceed clean baseline
 
         return {
             "detected": detected,
+            "rule_fired": rule_fired,
+            "ml_released": ml_released,
             "detection_latency_s": det_lat,
             "mitigation_latency_s": mit_lat,
             "fpr_baseline": fpr_baseline,
@@ -261,56 +276,88 @@ def legit_probe(host, victim, n=20):
         return 0
 
 
-# ----------------------------------------------------------------- main
+# averaged over the repeats of one case. Latencies average only over the
+# repeats where the attack was actually detected (ignoring the -1 misses).
+RATE_KEYS = ["detected", "rule_fired", "ml_released"]
+MEAN_KEYS = ["fpr_baseline", "fpr_flashcrowd", "legit_throughput_pct",
+             "controller_cpu_pct", "arp_blocked", "arp_total"]
+LAT_KEYS = ["detection_latency_s", "mitigation_latency_s"]
+
+
+def aggregate(results):
+    n = len(results)
+    out = {"repeats": n}
+    out["detection_rate"] = round(sum(r["detected"] for r in results) / n, 3)
+    out["rule_fire_rate"] = round(sum(r["rule_fired"] for r in results) / n, 3)
+    out["ml_release_rate"] = round(sum(r["ml_released"] for r in results) / n, 3)
+    for k in MEAN_KEYS:
+        vals = [r[k] for r in results if r.get(k, -1) is not None and r.get(k, -1) >= 0]
+        out[k] = round(sum(vals) / len(vals), 2) if vals else -1
+    for k in LAT_KEYS:
+        vals = [r[k] for r in results if r.get(k, -1) >= 0]
+        out[k] = round(sum(vals) / len(vals), 3) if vals else -1.0
+    return out
+
+
 def run_matrix(out):
-    from mininet.net import Mininet            # noqa: imported lazily
     from topology.edge_guard_topo import build
     from mininet.clean import cleanup
 
     rows = []
     for scen, poll, det, arp in matrix():
-        print("[case] %-10s poll=%2ds det=%-6s arp=%s" % (scen, poll, det, arp))
-        proc = None
-        net = None
-        try:
-            proc = start_controller(poll, det, arp)
-            _CTRL["proc"] = proc
-            net = build()
-            time.sleep(3)                       # let switches connect
-            res = run_case(net, scen, poll, det, arp)
-            res.update(scenario=scen, poll_s=poll, detector=det, arp_guard=arp)
-            rows.append(res)
-            print("       -> detected=%s det_lat=%ss mit_lat=%ss fpr_flash=%s tput=%s%%"
-                  % (res["detected"], res["detection_latency_s"],
-                     res["mitigation_latency_s"], res["fpr_flashcrowd"],
-                     res["legit_throughput_pct"]))
-        except Exception as e:
-            print("       !! case failed: %s" % e)
-        finally:
-            if net is not None:
-                net.stop()
-            stop_controller(proc)
-            cleanup()                           # clear stale OVS/namespaces
-            time.sleep(2)
+        print("[case] %-10s poll=%2ds det=%-6s arp=%s  (%d repeats)"
+              % (scen, poll, det, arp, REPEATS))
+        results = []
+        for rep in range(REPEATS):
+            proc = None
+            net = None
+            try:
+                proc = start_controller(poll, det, arp)
+                _CTRL["proc"] = proc
+                net = build()
+                time.sleep(3)                   # let switches connect
+                res = run_case(net, scen, poll, det, arp)
+                results.append(res)
+                print("   rep %d/%d -> detected=%s det_lat=%ss fpr_flash=%s tput=%s%%"
+                      % (rep + 1, REPEATS, res["detected"], res["detection_latency_s"],
+                         res["fpr_flashcrowd"], res["legit_throughput_pct"]))
+            except Exception as e:
+                print("   rep %d/%d !! failed: %s" % (rep + 1, REPEATS, e))
+            finally:
+                if net is not None:
+                    net.stop()
+                stop_controller(proc)
+                cleanup()                       # clear stale OVS/namespaces
+                time.sleep(2)
+        if results:
+            row = aggregate(results)
+            row.update(scenario=scen, poll_s=poll, detector=det, arp_guard=arp)
+            rows.append(row)
 
     with open(out, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=FIELDS)
         w.writeheader()
         for r in rows:
             w.writerow({k: r.get(k, "") for k in FIELDS})
-    print("\nwrote %d rows -> %s" % (len(rows), out))
+    print("\nwrote %d rows (%d repeats each) -> %s" % (len(rows), REPEATS, out))
 
 
 def main():
+    global REPEATS
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default="data/results.csv")
+    ap.add_argument("--repeats", type=int, default=REPEATS,
+                    help="runs per case, averaged (default %d; use 1 for a quick pass)" % REPEATS)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    REPEATS = a.repeats
 
     if a.dry_run:
+        cases = list(matrix())
         print("scenario    poll detector arp")
-        for scen, poll, det, arp in matrix():
+        for scen, poll, det, arp in cases:
             print("%-11s %4d %-8s %s" % (scen, poll, det, arp))
+        print("\n%d cases x %d repeats = %d runs" % (len(cases), REPEATS, len(cases) * REPEATS))
         return
 
     if os.geteuid() != 0:

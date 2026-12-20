@@ -63,6 +63,23 @@ MODEL_PATH = os.environ.get("EG_MODEL", "ml/model.joblib")
 MODE = os.environ.get("EG_DETECTOR", "hybrid")
 ARP_ON = os.environ.get("EG_ARP", "1") == "1"
 
+# Threshold auto-calibration: for EG_WARMUP seconds after benign traffic
+# first appears, learn the benign peak rates and set the packet-rate
+# thresholds to EG_CAL_FACTOR x that peak. 0 disables calibration and
+# uses the fixed thresholds (optionally overridden by EG_DST_PPS etc).
+WARMUP = int(os.environ.get("EG_WARMUP", "0"))
+CAL_FACTOR = float(os.environ.get("EG_CAL_FACTOR", "3.0"))
+
+
+def _rule_kwargs():
+    kw = {}
+    for env, key in (("EG_DST_PPS", "dst_pps"), ("EG_SUBNET_PPS", "subnet_pps"),
+                     ("EG_SRC_ENTROPY", "src_entropy"), ("EG_DST_ENTROPY", "dst_entropy")):
+        if os.environ.get(env):
+            kw[key] = float(os.environ[env])
+    return kw
+
+
 METER_ID = 1
 METER_RATE_KBPS = 2000       # temporary rate limit applied on first alert
 DROP_TIMEOUT = 30            # seconds a confirmed-attack drop rule lives
@@ -81,7 +98,10 @@ class EdgeGuard(app_manager.RyuApp):
         super(EdgeGuard, self).__init__(*args, **kwargs)
         self.datapaths = {}
         self.mac_to_port = {}
-        self.rules = RuleLayer()
+        self.rules = RuleLayer(**_rule_kwargs())
+        self.calibrating = WARMUP > 0
+        self.warmup_until = None
+        self.calibration = None          # set once calibration finishes
         self.arp = ArpGuard(dict(LAB_BINDINGS)) if ARP_ON else None
         self.model = self._load_model()
         self.mitigated = {}      # target -> (dpid, expiry)
@@ -115,7 +135,9 @@ class EdgeGuard(app_manager.RyuApp):
             "uptime_s": round(now - self.started, 1),
             "config": {"mode": MODE, "poll_s": POLL, "arp_guard": ARP_ON,
                        "model_loaded": bool(self.model),
-                       "switches": len(self.datapaths)},
+                       "switches": len(self.datapaths),
+                       "calibrating": self.calibrating,
+                       "calibration": self.calibration},
             "counters": dict(self.counters),
             "last_window": self.last_window,
             "active_mitigations": [
@@ -236,6 +258,21 @@ class EdgeGuard(app_manager.RyuApp):
             "n_dst": len({f[1] for f in flows}),
             "total_pps": round(sum(f[2] for f in flows) / POLL, 1),
         }
+
+        # Warm-up calibration: learn benign peaks, don't detect yet.
+        if self.calibrating:
+            if self.warmup_until is None:
+                self.warmup_until = time.time() + WARMUP
+                LOG.info("calibrating thresholds for %ds on benign traffic", WARMUP)
+            self.rules.observe_baseline(flows)
+            self.last_window["status"] = "calibrating"
+            if time.time() >= self.warmup_until:
+                self.calibration = self.rules.finalize_calibration(factor=CAL_FACTOR)
+                self.calibrating = False
+                LOG.info("calibrated: %s", self.calibration)
+                self._event("calibrated", **self.calibration)
+            return
+
         alert = self.rules.evaluate(flows)
         if not alert:
             self.last_window["status"] = "clear"

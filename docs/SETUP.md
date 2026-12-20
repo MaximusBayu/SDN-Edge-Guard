@@ -73,24 +73,44 @@ It needs root (Mininet) and the venv's Python so Ryu is importable:
 
 ```bash
 pip install psutil                             # for controller CPU sampling
-python3 experiments/run.py --dry-run           # print the 26-case plan
+python3 experiments/run.py --dry-run           # print the plan (26 cases x repeats)
 sudo -E ~/ryu-venv/bin/python experiments/run.py --out data/results.csv
+# quick pass (1 run per case, ~30 min) instead of the default 3:
+# sudo -E ~/ryu-venv/bin/python experiments/run.py --repeats 1 --out data/results.csv
 python3 experiments/plot.py --data data/results.csv
 ```
 
 `sudo -E` keeps your environment (so the venv and `RYU_MANAGER` are
 found). Set `RYU_MANAGER=~/ryu-venv/bin/ryu-manager` if `ryu-manager`
-is not on root's PATH. The whole matrix takes roughly 30 minutes.
+is not on root's PATH. Each case is run `--repeats` times (default 3)
+and averaged; the full matrix at 3 repeats takes roughly 90 minutes, or
+~30 at `--repeats 1`.
 
-Metrics come from the controller's own JSON API, phase by phase:
+**Threshold calibration.** At the start of every case the controller
+spends its first few seconds (`EG_WARMUP`, set automatically) learning
+the benign traffic's peak rates, then sets the packet-rate thresholds to
+`EG_CAL_FACTOR` x that peak (default 3x). This is why the rules adapt to
+your VM instead of using hard-coded numbers. You can still pin
+thresholds by hand with `EG_DST_PPS` / `EG_SUBNET_PPS` /
+`EG_SRC_ENTROPY` / `EG_DST_ENTROPY`.
+
+Metrics come from the controller's own JSON API, phase by phase, averaged
+over the repeats:
 
 | Column | Meaning |
 |--------|---------|
-| `detected`, `detection_latency_s`, `mitigation_latency_s` | did it catch the attack, and how fast (attack start → alert / drop) |
-| `fpr_baseline`, `fpr_flashcrowd` | drops during benign / flash-crowd phases — should be 0 |
-| `legit_throughput_pct` | legit request success during the attack vs baseline |
+| `detection_rate` | fraction of repeats where the attack was dropped |
+| `rule_fire_rate` | fraction where the rule layer raised an alert |
+| `ml_release_rate` | fraction where the rule fired but **ML released it** (a miss by the model) |
+| `detection_latency_s`, `mitigation_latency_s` | attack start → alert / drop (averaged over detected runs) |
+| `fpr_baseline`, `fpr_flashcrowd` | drops per window during the benign / flash-crowd phases — should be 0 |
+| `legit_throughput_pct` | legit request success during the attack vs the clean baseline (capped at 100) |
 | `controller_cpu_pct` | mean CPU of the Ryu process during the attack |
 | `arp_blocked` / `arp_total` | spoofed ARP packets blocked (arp_poison scenario) |
+
+`ml_release_rate` is the one to watch: a high value means the model is
+classifying real attacks as benign and must be retrained on real
+captures (the shipped demo model is trained on synthetic data).
 
 These are the numbers for the final report's results section.
 

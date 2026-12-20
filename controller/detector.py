@@ -41,22 +41,62 @@ class RuleLayer:
 
     `flows` is an iterable of (src_ip, dst_ip, pkts, interval_s).
     Returns a dict describing the alert (empty if nothing fired).
+
+    Thresholds are per-instance so the controller can override them from
+    the environment, and `observe_baseline` / `finalize_calibration`
+    let it auto-tune the packet-rate thresholds to the benign traffic it
+    actually sees (so the same rules work across different link speeds and
+    testbeds instead of using hard-coded numbers).
     """
 
-    def evaluate(self, flows):
+    def __init__(self, dst_pps=DST_PPS_THRESHOLD, subnet_pps=SUBNET_PPS_THRESHOLD,
+                 src_entropy=SRC_ENTROPY_SPIKE, dst_entropy=DST_ENTROPY_DROP):
+        self.dst_pps_threshold = float(dst_pps)
+        self.subnet_pps_threshold = float(subnet_pps)
+        self.src_entropy_spike = float(src_entropy)
+        self.dst_entropy_drop = float(dst_entropy)
+        self._base_dst_max = 0.0
+        self._base_subnet_max = 0.0
+
+    # ---- window measurement ------------------------------------------
+    @staticmethod
+    def _window(flows):
         dst_pps = defaultdict(float)
         subnet_pps = defaultdict(float)
         src_counts = defaultdict(int)
         dst_counts = defaultdict(int)
-        interval = 1.0
-
         for src, dst, pkts, iv in flows:
-            interval = iv or 1.0
-            dst_pps[dst] += pkts / interval
-            subnet_pps[subnet24(dst)] += pkts / interval
+            iv = iv or 1.0
+            dst_pps[dst] += pkts / iv
+            subnet_pps[subnet24(dst)] += pkts / iv
             src_counts[src] += pkts
             dst_counts[dst] += pkts
+        return dst_pps, subnet_pps, src_counts, dst_counts
 
+    # ---- auto-calibration on benign traffic --------------------------
+    def observe_baseline(self, flows):
+        """Record the peak benign rates seen, for threshold calibration."""
+        dst_pps, subnet_pps, _, _ = self._window(flows)
+        self._base_dst_max = max(self._base_dst_max, max(dst_pps.values(), default=0.0))
+        self._base_subnet_max = max(self._base_subnet_max,
+                                    max(subnet_pps.values(), default=0.0))
+
+    def finalize_calibration(self, factor=3.0, floor_dst=400.0, floor_subnet=800.0):
+        """Set packet-rate thresholds to `factor` x the benign peak.
+
+        A floor keeps the thresholds sane when the benign sample is tiny.
+        Entropy thresholds are left as configured. Returns the new values.
+        """
+        self.dst_pps_threshold = max(floor_dst, self._base_dst_max * factor)
+        self.subnet_pps_threshold = max(floor_subnet, self._base_subnet_max * factor)
+        return {"dst_pps": round(self.dst_pps_threshold, 1),
+                "subnet_pps": round(self.subnet_pps_threshold, 1),
+                "benign_dst_max": round(self._base_dst_max, 1),
+                "benign_subnet_max": round(self._base_subnet_max, 1)}
+
+    # ---- detection ---------------------------------------------------
+    def evaluate(self, flows):
+        dst_pps, subnet_pps, src_counts, dst_counts = self._window(flows)
         src_h = shannon_entropy(src_counts)
         dst_h = shannon_entropy(dst_counts)
 
@@ -65,15 +105,16 @@ class RuleLayer:
 
         reasons = []
         target = None
-        if hot_dst[1] >= DST_PPS_THRESHOLD:
+        if hot_dst[1] >= self.dst_pps_threshold:
             reasons.append("dst_pps")
             target = hot_dst[0]
-        if hot_net[1] >= SUBNET_PPS_THRESHOLD:
+        if hot_net[1] >= self.subnet_pps_threshold:
             reasons.append("subnet_pps")
             target = target or hot_net[0]
-        if src_h >= SRC_ENTROPY_SPIKE:
+        if src_h >= self.src_entropy_spike:
             reasons.append("src_entropy_high")
-        if dst_h <= DST_ENTROPY_DROP and dst_counts:
+            target = target or hot_net[0]        # carpet: many srcs, spread dsts
+        if dst_h <= self.dst_entropy_drop and dst_counts:
             reasons.append("dst_entropy_low")
             target = target or hot_dst[0]
 
