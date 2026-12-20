@@ -1,0 +1,17 @@
+scenario,poll_s,detector,detection_rate,precision,fpr,windows_to_detect,modeled_latency_s
+syn_burst,30,rules,1.0,0.425,1.0,0.0,15.0
+syn_burst,30,hybrid,1.0,1.0,0.0,0.0,15.0
+syn_burst,10,rules,1.0,0.425,1.0,0.0,5.0
+syn_burst,10,hybrid,1.0,1.0,0.0,0.0,5.0
+syn_burst,5,rules,1.0,0.429,0.983,0.0,2.5
+syn_burst,5,hybrid,1.0,1.0,0.0,0.0,2.5
+syn_burst,2,rules,1.0,0.425,1.0,0.0,1.0
+syn_burst,2,hybrid,1.0,1.0,0.0,0.0,1.0
+carpet,30,rules,1.0,0.725,1.0,0.0,15.0
+carpet,30,hybrid,1.0,1.0,0.0,0.0,15.0
+carpet,10,rules,1.0,0.725,1.0,0.0,5.0
+carpet,10,hybrid,1.0,1.0,0.0,0.0,5.0
+carpet,5,rules,1.0,0.725,1.0,0.0,2.5
+carpet,5,hybrid,1.0,1.0,0.0,0.0,2.5
+carpet,2,rules,1.0,0.725,1.0,0.0,1.0
+carpet,2,hybrid,1.0,1.0,0.0,0.0,1.0
