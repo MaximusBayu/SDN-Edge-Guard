@@ -60,6 +60,8 @@ T_BASELINE = 16
 T_FLASH = 16
 T_ATTACK = 30
 WARMUP = 12                  # controller threshold calibration, within baseline
+SETTLE = 5                   # gap after the flash crowd so its meter releases
+                             # resolve before the attack window opens
 REPEATS = int(os.environ.get("EG_REPEATS", "3"))
 
 FIELDS = ["scenario", "poll_s", "detector", "arp_guard", "repeats",
@@ -107,6 +109,28 @@ def events_since(ts, kinds=None):
     if kinds:
         out = [e for e in out if e.get("kind") in kinds]
     return out
+
+
+def wait_calibrated(poll, extra=15):
+    """Block until the controller has finished threshold calibration on clean
+    baseline traffic (config.calibrating == False).
+
+    Without this, at long poll intervals the first stats window — and thus the
+    whole warm-up — only lands after the attack has already started, so the
+    detector is still in 'calibrating' mode during the attack and reports zero
+    detection. Gating the attack on calibration makes every poll value see a
+    clean baseline first. Returns False if calibration never reported done."""
+    if WARMUP <= 0:
+        return True
+    deadline = time.time() + 2 * poll + WARMUP + extra
+    while time.time() < deadline:
+        try:
+            if not api_state().get("config", {}).get("calibrating", True):
+                return True
+        except Exception:
+            pass
+        time.sleep(1)
+    return False
 
 
 # ------------------------------------------------------------ controller
@@ -170,17 +194,25 @@ def run_case(net, scen, poll, det, arp):
     bots = [net.get("bot%d" % i) for i in range(1, 4)]
     victim = srv.IP()
 
-    # victim sink + steady benign load
+    # victim sink + steady benign load. The benign clients must outlast the
+    # whole case, including the (poll-dependent) calibration wait, so the
+    # network still has legitimate load during the attack phase.
+    bg_dur = 2 * poll + WARMUP + T_BASELINE + T_FLASH + SETTLE + T_ATTACK + 60
     sink = bg(srv, "python3 traffic/legit.py serve 80")
     time.sleep(1)
-    baseline = [bg(u, "python3 traffic/legit.py client %s --rps 15 --duration 90" % victim)
+    baseline = [bg(u, "python3 traffic/legit.py client %s --rps 15 --duration %d"
+                   % (victim, bg_dur))
                 for u in users[:2]]
 
     procs = [sink] + baseline
     # false positives are counted as a RATE: drops / windows in the phase.
     win = lambda dur: max(1, round(dur / poll))
     try:
-        # ---- phase 1: baseline (also the controller's calibration window) ----
+        # ---- calibration: let the controller finish learning benign peaks on
+        # clean traffic BEFORE any surge or attack (fixes 0-detection at poll 30).
+        wait_calibrated(poll)
+
+        # ---- phase 1: baseline (detector now active) ----
         t_base = time.time()
         time.sleep(T_BASELINE - 4)
         # measure the clean legit success rate HERE, during calm baseline,
@@ -196,6 +228,10 @@ def run_case(net, scen, poll, det, arp):
         procs.append(fc)
         time.sleep(T_FLASH)
         fpr_flash = round(len(events_since(t_flash, {"mitigated"})) / win(T_FLASH), 3)
+
+        # settle: let the flash crowd's meter releases resolve so they don't
+        # leak into the attack window and inflate the ML-release counter.
+        time.sleep(SETTLE)
 
         # ---- phase 3: attack ----
         arp_blocked = arp_total = -1
@@ -214,12 +250,20 @@ def run_case(net, scen, poll, det, arp):
 
         mit = events_since(t_atk, {"mitigated"})
         alerts = events_since(t_atk, {"alert"})
-        released = events_since(t_atk, {"released"})
         rule_fired = 1 if alerts else 0
-        ml_released = 1 if (released and not mit) else 0
         detected = 1 if mit else 0
         det_lat = round(alerts[0]["ts"] - t_atk, 3) if alerts else -1.0
         mit_lat = round(mit[0]["ts"] - t_atk, 3) if mit else -1.0
+
+        # ML-release: the two-stage path let a flow go after a rule alert. Count
+        # it only for a target that actually alerted in THIS attack window and
+        # was not dropped — so a benign flash-crowd release (different window /
+        # target) can't inflate it.
+        atk_targets = {a.get("target") for a in alerts}
+        mit_targets = {m.get("target") for m in mit}
+        ml_released = 1 if any(
+            r.get("target") in atk_targets and r.get("target") not in mit_targets
+            for r in events_since(t_atk, {"released"})) else 0
 
         if scen == "arp_poison":
             blocks = events_since(t_atk, {"arp_block"})
@@ -227,6 +271,10 @@ def run_case(net, scen, poll, det, arp):
             arp_total = arp_blocked          # every spoofed ARP seen was blocked
             detected = 1 if arp_blocked > 0 else 0
             rule_fired = detected
+            ml_released = 0                  # ARP path has no ML-release stage
+            # latency for ARP comes from the first block, not alert/mitigated
+            det_lat = round(blocks[0]["ts"] - t_atk, 3) if blocks else -1.0
+            mit_lat = det_lat
 
         atk_ok = legit_probe(users[3], victim)
         tput = round(100.0 * atk_ok / base_ok, 1) if base_ok else -1.0
