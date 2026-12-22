@@ -39,7 +39,7 @@ from ryu.controller.handler import (CONFIG_DISPATCHER, MAIN_DISPATCHER,
                                      DEAD_DISPATCHER, set_ev_cls)
 from ryu.ofproto import ofproto_v1_3
 from ryu.lib import hub
-from ryu.lib.packet import packet, ethernet, ether_types
+from ryu.lib.packet import packet, ethernet, ether_types, ipv4
 from ryu.app.wsgi import ControllerBase, WSGIApplication, route
 from webob import Response
 
@@ -105,6 +105,9 @@ class EdgeGuard(app_manager.RyuApp):
         self.arp = ArpGuard(dict(LAB_BINDINGS)) if ARP_ON else None
         self.model = self._load_model()
         self.mitigated = {}      # target -> (dpid, expiry)
+        # OpenFlow packet_count is a CUMULATIVE counter, so to get a per-poll
+        # packet rate we remember each flow's last count and use the delta.
+        self._prev_counts = {}   # (dpid, src, dst) -> packet_count at last poll
 
         # Dashboard state.
         self.started = time.time()
@@ -210,7 +213,18 @@ class EdgeGuard(app_manager.RyuApp):
         out_port = self.mac_to_port[dp.id].get(eth.dst, ofp.OFPP_FLOOD)
         actions = [psr.OFPActionOutput(out_port)]
         if out_port != ofp.OFPP_FLOOD:
-            self.add_flow(dp, 1, psr.OFPMatch(eth_dst=eth.dst), actions, timeout=30)
+            # Install an IPv4-keyed flow so the per-flow stats carry
+            # ipv4_src/ipv4_dst (one entry per src->dst pair). This is what the
+            # detector reads; a plain eth_dst match would carry no IP fields and
+            # the stats collector would skip it. Non-IP packets (e.g. ARP) still
+            # fall back to the L2 match.
+            ip4 = pkt.get_protocol(ipv4.ipv4)
+            if ip4 is not None:
+                match = psr.OFPMatch(eth_type=ether_types.ETH_TYPE_IP,
+                                     ipv4_src=ip4.src, ipv4_dst=ip4.dst)
+            else:
+                match = psr.OFPMatch(eth_dst=eth.dst)
+            self.add_flow(dp, 1, match, actions, timeout=30)
         dp.send_msg(psr.OFPPacketOut(datapath=dp, buffer_id=msg.buffer_id,
                                      in_port=in_port, actions=actions,
                                      data=msg.data if msg.buffer_id == ofp.OFP_NO_BUFFER else None))
@@ -241,12 +255,23 @@ class EdgeGuard(app_manager.RyuApp):
     def stats_reply(self, ev):
         dp = ev.msg.datapath
         flows = []
+        new_counts = {}
         for st in ev.msg.body:
             m = st.match
             src = m.get("ipv4_src"); dst = m.get("ipv4_dst")
             if not src or not dst:
                 continue
-            flows.append((src, dst, st.packet_count, POLL))
+            key = (dp.id, src, dst)
+            cur = st.packet_count                  # cumulative since install
+            prev = self._prev_counts.get(key, 0)
+            delta = cur - prev                     # packets in THIS interval
+            if delta < 0:                          # flow re-installed / reset
+                delta = cur
+            new_counts[key] = cur
+            flows.append((src, dst, delta, POLL))
+        # keep only flows seen this round, so a flow that expired and later
+        # reappears is treated as fresh instead of diffed against a stale count
+        self._prev_counts = new_counts
         if not flows:
             return
 

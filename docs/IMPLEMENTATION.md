@@ -66,8 +66,16 @@ seconds. The reply handler `stats_reply` turns each flow entry into a
 tuple:
 
 ```python
-(src_ip, dst_ip, packet_count, interval_seconds)
+(src_ip, dst_ip, packets_this_interval, interval_seconds)
 ```
+
+`packets_this_interval` is a **delta**, not OpenFlow's raw `packet_count`.
+OpenFlow reports `packet_count` as a cumulative counter (total packets
+since the flow was installed), so the controller remembers each flow's
+previous count and subtracts it — otherwise dividing a cumulative counter
+by the interval would report a rate that only ever climbs. Forwarding
+flows are installed with an IPv4 match (one entry per `src -> dst` pair)
+so these stats actually carry the IP addresses the detector keys on.
 
 That list of tuples is the single "window" everything downstream
 consumes. The poll interval is the most important knob in the whole
